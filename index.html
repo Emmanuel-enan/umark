@@ -1116,18 +1116,51 @@ function fixOcrCodes(text){
 
 // ---------- import des notes (page « Notes » de Brightspace : capture ou texte) ----------
 const GRADE_SKIP = /(note finale|final calculated|calculated final|final grade|moyenne de la classe|class average|moyenne du cours|total|sous-total|subtotal|commentaires?|feedback|élément de note|grade item|pondération obtenue|weight achieved)/i;
+// Lettre seule (app Pulse : « A+ » au-dessus de « TEST 1 ») → note estimée au milieu de l'intervalle du barème
+const LETTER_RE = /^(A\+|A-|A|B\+|B-|B|C\+|C-|C|D\+|D-|D|E|F)$/;
+function letterMid(letter){
+  for (const key of [state.gradeScale, "uottawa", "four"]){
+    const rows = (SCALES[key] || {}).rows || [];
+    const i = rows.findIndex(r => r[1] === letter);
+    if (i >= 0){ const lo = rows[i][0], hi = i === 0 ? 100 : rows[i - 1][0] - 1; return Math.round((lo + hi) / 2 * 10) / 10; }
+  }
+  return null;
+}
 function parseGrades(text){
   const lines = String(text || "").split(/\r?\n/)
     .map(l => l.replace(/ {2,}|\t/g, "\t").replace(/[  ]+/g, " ").replace(/\s*\t\s*/g, "\t").trim()).filter(Boolean);
   const clean = t => t.replace(/^[\s:–—\-.…|•·*▪◦]+|[\s:–—\-.…|•·=(]+$/g, "").trim();
   const label = l => (l.split("\t").map(clean).find(c => /[A-Za-zÀ-ÿ]{2,}/.test(c)) || "");
   const out = [];
+  const asLetter = l => {                       // la lecture d'image écrit parfois « At » pour « A+ », « A— » pour « A- »
+    const t = l.replace(/\s+/g, "").replace(/[—–]/g, "-").replace(/^([A-F])t$/, "$1+").replace(/^([A-F])\*$/, "$1+");
+    return LETTER_RE.test(t) ? t : null;
+  };
+  const used = new Set();
   lines.forEach((line, i) => {
+    const L = asLetter(line);
+    if (L){
+      // le nom de l'évaluation est sur la ligne suivante (Pulse) ; sinon sur la précédente
+      for (const j of [i + 1, i - 1]){
+        const t = lines[j];
+        if (!t || used.has(j) || asLetter(t) || /\d\s*(\/|%)/.test(t)) continue;
+        let title = label(t);
+        if (!title || GRADE_SKIP.test(title) || /^(voir les notes|les notes finales|contenu|notes)$/i.test(title)) continue;
+        if (title.length > 60) title = title.slice(0, 60).replace(/\s\S*$/, "") + "…";
+        const mid = letterMid(L);
+        if (mid !== null){ out.push({title, score: mid, max: 100, letter: L}); used.add(j); }
+        break;
+      }
+      return;
+    }
+    if (used.has(i)) return;
     let score = null, max = null, at = -1;
     let fr_ = null;
     for (const m of line.matchAll(/(\d+(?:[.,]\d+)?)\s*\/\s*(\d+(?:[.,]\d+)?)/g)){
       let a = num(m[1]); const b = num(m[2]);
-      if (!(b > 0) || !Number.isInteger(b) || b > 1000) continue;          // un « sur » est un nombre entier (20, 100…)
+      // un « sur » est un entier (20, 100…), ou un petit nombre à virgule (« 2,25/2,5 ») ; « 15,5/77,5 » vient de colonnes mélangées
+      const repeated = line.split(m[0]).length > 2 || new RegExp(m[1].replace(/[.,]/, "[.,:]") + "\\s*\\/\\s*" + m[2].replace(/[.,]/, "[.,:;]+")).test(line.slice(m.index + m[0].length));
+      if (!(b > 0) || b > 1000 || (!Number.isInteger(b) && b > 10 && !repeated)) continue;
       if (a > b && /^\d{2,3}$/.test(m[1]) && a / 10 <= b) a = a / 10;      // virgule perdue à la lecture : « 45/5 » = 4,5/5
       if (a < 0 || a > b * 1.5) continue;
       fr_ = {index: m.index, a, b}; break;
@@ -1220,10 +1253,10 @@ function gradesModal(m){
       + `<option value="__new" ${sel === "__new" ? "selected" : ""}>+ Nouvelle évaluation</option>`;
     const nMatch = found.filter(g => g.match).length;
     $("gprev").innerHTML = `<div class="sect"><h4>${found.length} note${found.length > 1 ? "s" : ""} trouvée${found.length > 1 ? "s" : ""} · ${nMatch} reliée${nMatch > 1 ? "s" : ""} à tes évaluations</h4>
-      <p>Pour chaque note, vérifie le chiffre et l'évaluation choisie. Les notes non reliées sont décochées.</p>
+      <p>Pour chaque note, vérifie le chiffre et l'évaluation choisie. Les notes non reliées sont décochées.${found.some(g => g.letter) ? " Certaines notes ne sont qu'une lettre (app Pulse) : Umark met le milieu de l'intervalle. Pour la note exacte, utilise « Voir les notes dans le navigateur »." : ""}</p>
       <div class="prev">${found.map((g, i) => `<div class="prow gr ${g.match ? "" : "off"}">
         <input type="checkbox" data-i="${i}" data-f="on" ${g.match ? "checked" : ""} aria-label="Importer">
-        <div><div class="gl">${esc(g.title)}</div><select data-i="${i}" data-f="to" aria-label="Évaluation">${opts(g.match || "__new")}</select></div>
+        <div><div class="gl">${esc(g.title)}</div>${g.letter ? `<div class="tag">Lettre ${esc(g.letter)} seulement : note estimée, corrige-la si tu connais la vraie</div>` : ""}<select data-i="${i}" data-f="to" aria-label="Évaluation">${opts(g.match || "__new")}</select></div>
         <input data-i="${i}" data-f="score" value="${fr(g.score, 3)}" inputmode="decimal" aria-label="Note">
         <div class="sl">/</div>
         <input data-i="${i}" data-f="max" value="${fr(g.max, 3)}" inputmode="decimal" aria-label="Sur">
